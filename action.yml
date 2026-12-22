@@ -1,0 +1,193 @@
+name: "Staryard Deploy"
+description: "Build and deploy an application with Staryard CLI (supports DOKS Control Plane Firewall and generic kubeconfig)"
+
+inputs:
+  working-directory:
+    description: "Directory containing staryard.toml"
+    required: false
+    default: "."
+  staryard-repo:
+    description: "Staryard CLI repository"
+    required: false
+    default: "sunriser-sh/staryard"
+  staryard-ref:
+    description: "Branch, tag, or SHA of staryard to build"
+    required: false
+    default: "main"
+  staryard-repo-token:
+    description: "GitHub token to checkout staryard (required if repo is private)"
+    required: false
+    default: ""
+  deploy-timeout:
+    description: "Timeout passed to staryard deploy"
+    required: false
+    default: "10m"
+  deploy-args:
+    description: "Extra arguments passed to staryard deploy"
+    required: false
+    default: "--to current-cluster"
+
+  # Option A: DigitalOcean Kubernetes (DOKS) + automatic Control Plane Firewall handling
+  do-token:
+    description: "DigitalOcean API token (enables doctl + DOKS firewall automation)"
+    required: false
+    default: ""
+  do-cluster:
+    description: "DOKS cluster name or ID"
+    required: false
+    default: ""
+  do-manage-firewall:
+    description: "Temporarily allow and remove runner IP in DOKS Control Plane Firewall"
+    required: false
+    default: "true"
+
+  # Option B: Generic kubeconfig (non-DOKS clusters)
+  kubeconfig-base64:
+    description: "Base64-encoded kubeconfig file (used when do-token is empty)"
+    required: false
+    default: ""
+
+  # Optional Container Registry login (for Docker-based apps like swing-analysis)
+  registry:
+    description: "Container registry host (e.g. ghcr.io)"
+    required: false
+    default: "ghcr.io"
+  registry-username:
+    description: "Container registry username"
+    required: false
+    default: ""
+  registry-password:
+    description: "Container registry password or token (e.g. GITHUB_TOKEN or PAT)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Checkout staryard CLI
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.staryard-repo }}
+        ref: ${{ inputs.staryard-ref }}
+        token: ${{ inputs.staryard-repo-token || github.token }}
+        path: .staryard-cli
+
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: .staryard-cli/go.mod
+        cache-dependency-path: .staryard-cli/go.sum
+
+    - name: Build staryard CLI and clean workspace
+      shell: bash
+      run: |
+        set -euo pipefail
+        (cd .staryard-cli && go build -o "${{ runner.temp }}/staryard" ./cmd/staryard)
+        rm -rf .staryard-cli
+
+    - name: Login to Container Registry
+      if: inputs.registry-password != ''
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username || github.actor }}
+        password: ${{ inputs.registry-password }}
+
+    - name: Install doctl
+      if: inputs.do-token != ''
+      uses: digitalocean/action-doctl@v2
+      with:
+        token: ${{ inputs.do-token }}
+
+    - name: Allow runner IP in DOKS firewall
+      id: allow_ip
+      if: inputs.do-token != '' && inputs.do-manage-firewall == 'true'
+      shell: bash
+      env:
+        DO_CLUSTER: ${{ inputs.do-cluster }}
+      run: |
+        set -euo pipefail
+        if [ -z "$DO_CLUSTER" ]; then
+          echo "do-cluster is required when do-token is set" >&2
+          exit 1
+        fi
+
+        RUNNER_IP=$(curl -4 -fsSL https://api.ipify.org || curl -4 -fsSL https://checkip.amazonaws.com)
+        RUNNER_CIDR="${RUNNER_IP}/32"
+        echo "runner_cidr=${RUNNER_CIDR}" >> "$GITHUB_OUTPUT"
+
+        UPDATED_LIST=$(doctl kubernetes cluster get "$DO_CLUSTER" -o json | jq -r --arg ip "$RUNNER_CIDR" '
+          (if type == "array" then .[0] else . end)
+          | ((.control_plane_firewall.allowed_addresses // []) + [$ip])
+          | unique | join(",")
+        ')
+
+        echo "Adding ${RUNNER_CIDR} to DOKS control plane firewall (${DO_CLUSTER})..."
+        doctl kubernetes cluster update "$DO_CLUSTER" \
+          --enable-control-plane-firewall \
+          --control-plane-firewall-allowed-addresses "$UPDATED_LIST"
+
+    - name: Save DOKS kubeconfig and wait for API access
+      if: inputs.do-token != ''
+      shell: bash
+      env:
+        DO_CLUSTER: ${{ inputs.do-cluster }}
+      run: |
+        set -euo pipefail
+        doctl kubernetes cluster kubeconfig save "$DO_CLUSTER"
+        for i in $(seq 1 12); do
+          if kubectl --request-timeout=5s get --raw=/readyz >/dev/null 2>&1; then
+            echo "Cluster API reachable"
+            exit 0
+          fi
+          echo "Waiting for firewall propagation ($i/12)..."
+          sleep 5
+        done
+        echo "Timed out waiting for DOKS API access" >&2
+        exit 1
+
+    - name: Setup generic kubeconfig
+      if: inputs.do-token == '' && inputs.kubeconfig-base64 != ''
+      shell: bash
+      env:
+        KUBECONFIG_B64: ${{ inputs.kubeconfig-base64 }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.kube"
+        printf '%s' "$KUBECONFIG_B64" | base64 -d > "$HOME/.kube/config"
+        chmod 600 "$HOME/.kube/config"
+
+    - name: Deploy with staryard
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        DEPLOY_TIMEOUT: ${{ inputs.deploy-timeout }}
+        DEPLOY_ARGS: ${{ inputs.deploy-args }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2086
+        "${{ runner.temp }}/staryard" deploy $DEPLOY_ARGS --timeout "$DEPLOY_TIMEOUT"
+
+    - name: Remove runner IP from DOKS firewall
+      if: always() && steps.allow_ip.outputs.runner_cidr != ''
+      shell: bash
+      env:
+        DO_CLUSTER: ${{ inputs.do-cluster }}
+        RUNNER_CIDR: ${{ steps.allow_ip.outputs.runner_cidr }}
+      run: |
+        set -euo pipefail
+        CLEAN_LIST=$(doctl kubernetes cluster get "$DO_CLUSTER" -o json | jq -r --arg ip "$RUNNER_CIDR" '
+          (if type == "array" then .[0] else . end)
+          | (.control_plane_firewall.allowed_addresses // [])
+          | map(select(. != $ip)) | unique | join(",")
+        ')
+
+        if [ -z "$CLEAN_LIST" ]; then
+          echo "Refusing to update firewall with empty allowlist" >&2
+          exit 1
+        fi
+
+        echo "Removing ${RUNNER_CIDR} from DOKS control plane firewall (${DO_CLUSTER})..."
+        doctl kubernetes cluster update "$DO_CLUSTER" \
+          --enable-control-plane-firewall \
+          --control-plane-firewall-allowed-addresses "$CLEAN_LIST"
