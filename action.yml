@@ -1,5 +1,5 @@
 name: "Staryard Deploy"
-description: "Build and deploy an application with Staryard CLI (supports DOKS Control Plane Firewall and generic kubeconfig)"
+description: "Build and deploy an application with Staryard CLI (modular cloud provider scripts + generic kubeconfig)"
 
 inputs:
   working-directory:
@@ -27,9 +27,15 @@ inputs:
     required: false
     default: "--to current-cluster"
 
-  # Option A: DigitalOcean Kubernetes (DOKS) + automatic Control Plane Firewall handling
+  # Cloud provider selection (e.g. digitalocean; auto-detected if do-token is set)
+  cloud-provider:
+    description: "Cloud provider script name under scripts/provider/ (e.g. digitalocean)"
+    required: false
+    default: ""
+
+  # DigitalOcean options
   do-token:
-    description: "DigitalOcean API token (enables doctl + DOKS firewall automation)"
+    description: "DigitalOcean API token"
     required: false
     default: ""
   do-cluster:
@@ -40,14 +46,18 @@ inputs:
     description: "Temporarily allow and remove runner IP in DOKS Control Plane Firewall"
     required: false
     default: "true"
-
-  # Option B: Generic kubeconfig (non-DOKS clusters)
-  kubeconfig-base64:
-    description: "Base64-encoded kubeconfig file (used when do-token is empty)"
+  doctl-version:
+    description: "Pin doctl version (defaults to latest release)"
     required: false
     default: ""
 
-  # Optional Container Registry login (for Docker-based apps like swing-analysis)
+  # Generic kubeconfig fallback (when cloud-provider is empty)
+  kubeconfig-base64:
+    description: "Base64-encoded kubeconfig file"
+    required: false
+    default: ""
+
+  # Optional Container Registry login
   registry:
     description: "Container registry host (e.g. ghcr.io)"
     required: false
@@ -64,6 +74,20 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Resolve cloud provider
+      id: cloud
+      shell: bash
+      env:
+        INPUT_PROVIDER: ${{ inputs.cloud-provider }}
+        INPUT_DO_TOKEN: ${{ inputs.do-token }}
+      run: |
+        set -euo pipefail
+        PROVIDER="$INPUT_PROVIDER"
+        if [[ -z "$PROVIDER" && -n "$INPUT_DO_TOKEN" ]]; then
+          PROVIDER="digitalocean"
+        fi
+        echo "provider=${PROVIDER}" >> "$GITHUB_OUTPUT"
+
     - name: Checkout staryard CLI
       uses: actions/checkout@v4
       with:
@@ -93,61 +117,21 @@ runs:
         username: ${{ inputs.registry-username || github.actor }}
         password: ${{ inputs.registry-password }}
 
-    - name: Install doctl
-      if: inputs.do-token != ''
-      uses: digitalocean/action-doctl@v2
-      with:
-        token: ${{ inputs.do-token }}
-
-    - name: Allow runner IP in DOKS firewall
-      id: allow_ip
-      if: inputs.do-token != '' && inputs.do-manage-firewall == 'true'
+    - name: Setup cloud provider
+      if: steps.cloud.outputs.provider != ''
       shell: bash
       env:
+        DO_TOKEN: ${{ inputs.do-token }}
         DO_CLUSTER: ${{ inputs.do-cluster }}
+        DO_MANAGE_FIREWALL: ${{ inputs.do-manage-firewall }}
+        DOCTL_VERSION: ${{ inputs.doctl-version }}
       run: |
-        set -euo pipefail
-        if [ -z "$DO_CLUSTER" ]; then
-          echo "do-cluster is required when do-token is set" >&2
-          exit 1
-        fi
-
-        RUNNER_IP=$(curl -4 -fsSL https://api.ipify.org || curl -4 -fsSL https://checkip.amazonaws.com)
-        RUNNER_CIDR="${RUNNER_IP}/32"
-        echo "runner_cidr=${RUNNER_CIDR}" >> "$GITHUB_OUTPUT"
-
-        UPDATED_LIST=$(doctl kubernetes cluster get "$DO_CLUSTER" -o json | jq -r --arg ip "$RUNNER_CIDR" '
-          (if type == "array" then .[0] else . end)
-          | ((.control_plane_firewall.allowed_addresses // []) + [$ip])
-          | unique | join(",")
-        ')
-
-        echo "Adding ${RUNNER_CIDR} to DOKS control plane firewall (${DO_CLUSTER})..."
-        doctl kubernetes cluster update "$DO_CLUSTER" \
-          --enable-control-plane-firewall \
-          --control-plane-firewall-allowed-addresses "$UPDATED_LIST"
-
-    - name: Save DOKS kubeconfig and wait for API access
-      if: inputs.do-token != ''
-      shell: bash
-      env:
-        DO_CLUSTER: ${{ inputs.do-cluster }}
-      run: |
-        set -euo pipefail
-        doctl kubernetes cluster kubeconfig save "$DO_CLUSTER"
-        for i in $(seq 1 12); do
-          if kubectl --request-timeout=5s get --raw=/readyz >/dev/null 2>&1; then
-            echo "Cluster API reachable"
-            exit 0
-          fi
-          echo "Waiting for firewall propagation ($i/12)..."
-          sleep 5
-        done
-        echo "Timed out waiting for DOKS API access" >&2
-        exit 1
+        bash "${{ github.action_path }}/scripts/manage-cloud.sh" \
+          --provider "${{ steps.cloud.outputs.provider }}" \
+          --action setup
 
     - name: Setup generic kubeconfig
-      if: inputs.do-token == '' && inputs.kubeconfig-base64 != ''
+      if: steps.cloud.outputs.provider == '' && inputs.kubeconfig-base64 != ''
       shell: bash
       env:
         KUBECONFIG_B64: ${{ inputs.kubeconfig-base64 }}
@@ -168,26 +152,15 @@ runs:
         # shellcheck disable=SC2086
         "${{ runner.temp }}/staryard" deploy $DEPLOY_ARGS --timeout "$DEPLOY_TIMEOUT"
 
-    - name: Remove runner IP from DOKS firewall
-      if: always() && steps.allow_ip.outputs.runner_cidr != ''
+    - name: Cleanup cloud provider
+      if: always() && steps.cloud.outputs.provider != ''
       shell: bash
       env:
+        DO_TOKEN: ${{ inputs.do-token }}
         DO_CLUSTER: ${{ inputs.do-cluster }}
-        RUNNER_CIDR: ${{ steps.allow_ip.outputs.runner_cidr }}
+        DO_MANAGE_FIREWALL: ${{ inputs.do-manage-firewall }}
+        DOCTL_VERSION: ${{ inputs.doctl-version }}
       run: |
-        set -euo pipefail
-        CLEAN_LIST=$(doctl kubernetes cluster get "$DO_CLUSTER" -o json | jq -r --arg ip "$RUNNER_CIDR" '
-          (if type == "array" then .[0] else . end)
-          | (.control_plane_firewall.allowed_addresses // [])
-          | map(select(. != $ip)) | unique | join(",")
-        ')
-
-        if [ -z "$CLEAN_LIST" ]; then
-          echo "Refusing to update firewall with empty allowlist" >&2
-          exit 1
-        fi
-
-        echo "Removing ${RUNNER_CIDR} from DOKS control plane firewall (${DO_CLUSTER})..."
-        doctl kubernetes cluster update "$DO_CLUSTER" \
-          --enable-control-plane-firewall \
-          --control-plane-firewall-allowed-addresses "$CLEAN_LIST"
+        bash "${{ github.action_path }}/scripts/manage-cloud.sh" \
+          --provider "${{ steps.cloud.outputs.provider }}" \
+          --action cleanup
