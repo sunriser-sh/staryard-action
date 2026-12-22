@@ -58,6 +58,7 @@ setup_do() {
 
   export DIGITALOCEAN_ACCESS_TOKEN="$DO_TOKEN"
   install_doctl
+  doctl auth init --access-token "$DO_TOKEN"
 
   if [[ "${DO_MANAGE_FIREWALL:-true}" == "true" ]]; then
     local runner_ip runner_cidr updated_list
@@ -94,7 +95,7 @@ setup_do() {
       sleep 5
     fi
   done
-  
+
   echo "Error: timed out waiting for DOKS API access" >&2
   exit 1
 }
@@ -132,6 +133,7 @@ cleanup_do() {
     --control-plane-firewall-allowed-addresses "$clean_list"
 
   rm -f "$STATE_FILE"
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/doctl/config.yaml"
 }
 
 case "$ACTION" in
