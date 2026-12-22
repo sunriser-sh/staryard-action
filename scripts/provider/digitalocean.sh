@@ -79,15 +79,22 @@ setup_do() {
   fi
 
   doctl kubernetes cluster kubeconfig save "$DO_CLUSTER"
-  for i in $(seq 1 12); do
-    if kubectl --request-timeout=5s get --raw=/readyz >/dev/null 2>&1; then
-      echo "Cluster API reachable"
-      return 0
+  local consecutive=0
+  for i in $(seq 1 24); do
+    if kubectl --request-timeout=5s get ns default >/dev/null 2>&1; then
+      consecutive=$((consecutive + 1))
+      if [[ "$consecutive" -ge 3 ]]; then
+        echo "Cluster API reachable (verified ${consecutive}x)"
+        return 0
+      fi
+      sleep 2
+    else
+      consecutive=0
+      echo "Waiting for firewall propagation ($i/24)..."
+      sleep 5
     fi
-    echo "Waiting for firewall propagation ($i/12)..."
-    sleep 5
   done
-
+  
   echo "Error: timed out waiting for DOKS API access" >&2
   exit 1
 }
